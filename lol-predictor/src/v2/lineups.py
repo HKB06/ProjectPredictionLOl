@@ -5,9 +5,12 @@ continue de compter le joueur parti (et d'ignorer l'arrivant) jusqu'au premier m
 Ici, le dernier cinq est corrigé par l'effectif suivi (`src.ingest.rosters`, relevé toutes les
 6 h sur Leaguepedia) :
 
-  - un joueur du dernier cinq toujours à l'effectif reste en place (même si un concurrent a
-    été recruté à son poste : on ne sait pas qui jouera) ;
-  - un joueur qui a quitté l'équipe est remplacé par le joueur de l'effectif à ce poste ;
+  - à un poste où l'équipe a inscrit quelqu'un à son prochain tournoi (`registered.csv`),
+    l'inscription décide : le titulaire sortant reste s'il est inscrit, sinon le premier
+    inscrit (ordre du wiki) prend sa place. C'est ce qui tranche quand l'effectif compte
+    plusieurs joueurs au même poste (remplaçant, académie, recrue) ;
+  - sans inscription à ce poste : un joueur du dernier cinq toujours à l'effectif reste en
+    place, un joueur parti est remplacé par le joueur de l'effectif à ce poste ;
   - s'il est parti sans remplaçant connu, le poste est tenu par un joueur « inconnu », noté
     au niveau moyen de la ligue : on ne garde pas le niveau de celui qui est parti.
 
@@ -15,11 +18,16 @@ Un arrivant déjà vu en compétition garde sa note, son pool de champions et se
 le lien entre sa fiche Leaguepedia et son identifiant Oracle est appris sur les effectifs par
 tournoi des saisons passées (même équipe, même tournoi, même pseudo).
 
-Limite : l'effectif Leaguepedia ne dit pas qui est remplaçant. Ce module ne peut pas être
-rejoué sur le passé (les effectifs ne sont relevés que depuis novembre 2026).
+Limites : l'effectif Leaguepedia ne dit pas qui est remplaçant (ses colonnes « remplaçant »
+et « stagiaire » sont vides) ; une inscription incomplète avant la saison peut écarter un
+titulaire dont la prolongation n'est pas encore annoncée (le changement est alors affiché :
+« non inscrit au … »). Ce module ne peut pas être rejoué sur le passé (les effectifs ne sont
+relevés que depuis novembre 2026) ; seule la règle d'inscription a été mesurée, sur 2025-2026
+(cf. `rosters.registered`).
 """
 from __future__ import annotations
 
+import datetime as dt
 from collections import defaultdict
 
 import pandas as pd
@@ -107,8 +115,52 @@ def _roster() -> pd.DataFrame:
     return _roster_cache["df"]
 
 
+def _registered() -> pd.DataFrame:
+    """Inscrits aux tournois à venir ou en cours (`rosters.registered`), relus quand le
+    fichier change. Vide tant que le relevé n'a pas tourné : on retombe sur l'effectif seul."""
+    from src.ingest import rosters as ro
+    path = ro.DIR / "registered.csv"
+    key = path.stat().st_mtime if path.exists() else None
+    if _roster_cache.get("reg_key") != key or "reg" not in _roster_cache:
+        try:
+            reg = ro.read("registered.csv")
+        except Exception:
+            reg = pd.DataFrame()
+        if len(reg):
+            reg = reg.assign(tkey=reg["team"].map(norm),
+                             pos=reg["role"].astype(str).str.strip().str.lower().map(ROSTER_ROLE),
+                             when=pd.to_datetime(reg["start"], errors="coerce"))
+        _roster_cache.update(reg_key=key, reg=reg)
+    return _roster_cache["reg"]
+
+
+def _next_tournament(keys: set, today: dt.date | None = None) -> tuple[pd.DataFrame, str | None]:
+    """Inscrits de l'équipe à son tournoi du moment, dans l'ordre du wiki : le dernier
+    tournoi commencé et pas fini ; à défaut le prochain (un tournoi pas encore daté passe en
+    dernier). Le début d'un tournoi efface donc le précédent, même si le wiki n'a pas noté
+    sa fin."""
+    from src.ingest import rosters as ro
+    reg = _registered()
+    if not len(reg):
+        return reg, None
+    mine = ro.open_tournaments(reg[reg["tkey"].isin(keys)], today)
+    if mine.empty:
+        return mine, None
+    started = mine[mine["when"] <= pd.Timestamp(today or dt.date.today())]
+    if len(started):
+        first = started.sort_values(["when", "tournament"])["tournament"].iloc[-1]
+    else:
+        first = mine.sort_values(["when", "tournament"], na_position="last")["tournament"].iloc[0]
+    return mine[mine["tournament"] == first].sort_values("n"), str(first)
+
+
 def expected(index: dict | None, team: str, last: dict) -> dict:
     """Le cinq attendu de `team`. `last` : {poste: identifiant} du dernier cinq aligné.
+
+    Deux sources, relevées sur Leaguepedia : l'effectif actuel de l'équipe, et les joueurs
+    qu'elle a inscrits à son prochain tournoi. À un poste où elle a inscrit quelqu'un,
+    l'inscription décide (le titulaire sortant reste s'il est inscrit, sinon le premier
+    inscrit prend sa place) ; aux autres postes, l'effectif décide.
 
     Renvoie {"lineup": {poste: identifiant}, "changes": [texte], "names": {identifiant: pseudo},
     "known": l'équipe a-t-elle un effectif suivi ?}."""
@@ -116,41 +168,70 @@ def expected(index: dict | None, team: str, last: dict) -> dict:
     if not index:
         return out
     cur = _roster()
-    if not len(cur):
-        return out
     keys = {norm(team)} | {norm(t) for t in index["team_lp"].get(team, ())}
-    rows = cur[cur["tkey"].isin(keys)]
-    if rows.empty:
+    rows = cur[cur["tkey"].isin(keys)] if len(cur) else cur
+    regs, tournament = _next_tournament(keys)
+    if not len(rows) and not len(regs):
         return out
     out["known"] = True
     pid_of, names = {}, index["names"]
     last_by_name = {norm(names.get(p, p)): p for p in last.values()}
-    for page, pid_name in zip(rows["player"], rows["id"]):
+
+    def resolve(page, pseudo) -> str:
         pid = index["page_pid"].get(page)
         if pid is None:                    # fiche non reliée : même pseudo que le dernier cinq,
-            key = norm(pid_name)           # sinon pseudo unique en compétition, sinon inconnu
+            key = norm(pseudo)             # sinon pseudo unique en compétition, sinon inconnu
             same = index.get("by_name", {}).get(key, [])
             pid = last_by_name.get(key) or (same[0] if len(same) == 1 else NEW + str(page))
-        pid_of[page] = pid
-        out["names"][pid] = names.get(pid, str(pid_name))
-    here = set(pid_of.values())
+        return pid
+
     at_role: dict[str, list] = defaultdict(list)
-    for page, pos in zip(rows["player"], rows["pos"]):
-        if isinstance(pos, str):
-            at_role[pos].append(pid_of[page])
-    used = {p for p in last.values() if p in here}
+    by_key: dict[str, str] = {}            # pseudo normalisé -> fiche de l'effectif
+    if len(rows):
+        for page, pid_name, pos in zip(rows["player"], rows["id"], rows["pos"]):
+            pid = pid_of[page] = resolve(page, pid_name)
+            out["names"][pid] = names.get(pid, str(pid_name))
+            by_key.setdefault(norm(_page_id(page)), page)
+            by_key.setdefault(norm(pid_name), page)
+            if isinstance(pos, str):
+                at_role[pos].append(pid)
+    # Inscrits au prochain tournoi : le wiki n'écrit pas toujours le joueur comme sa fiche
+    # (« lingyo » / « Lingyo ») ; on le rattache à l'effectif par le pseudo.
+    enrolled: dict[str, list] = defaultdict(list)
+    if len(regs):
+        for page, pos in zip(regs["player"], regs["pos"]):
+            if not isinstance(pos, str):
+                continue
+            mine = page if page in pid_of else by_key.get(norm(_page_id(page)))
+            if mine is not None:
+                pid = pid_of[mine]
+            else:
+                pid = pid_of[page] = resolve(page, _page_id(page))
+                out["names"][pid] = names.get(pid, _page_id(page))
+            if pid not in enrolled[pos]:
+                enrolled[pos].append(pid)
+    here = set(pid_of.values())
+    # 1) qui reste à son poste : inscrit à ce poste, ou, sans inscription, encore à l'effectif
+    kept = {role: p for role, p in last.items()
+            if (p in enrolled[role]) or (not enrolled[role] and p in here)}
+    used = set(kept.values())
+    # 2) les autres postes : premier inscrit libre, sinon premier joueur libre de l'effectif
     for role in ROLES:
         old = last.get(role)
-        if old in here:
+        if role in kept:
             continue
-        free = [p for p in at_role.get(role, []) if p not in used]
+        by_reg = bool(enrolled[role])
+        free = [p for p in (enrolled[role] if by_reg else at_role.get(role, [])) if p not in used]
         old_name = names.get(old, old) if old else "personne"
         if free:
             new = free[0]
             used.add(new)
             out["lineup"][role] = new
             more = f" (ou {', '.join(out['names'][p] for p in free[1:])})" if len(free) > 1 else ""
-            out["changes"].append(f"{role} : {out['names'][new]} remplace {old_name}{more}")
+            why = f", non inscrit au {tournament}" if by_reg and old in here else ""
+            out["changes"].append(f"{role} : {out['names'][new]} remplace {old_name}{why}{more}")
+        elif old in here:                  # inscrits déjà placés ailleurs : le sortant reste
+            used.add(old)
         elif old:
             ghost = f"{UNKNOWN}{team}:{role}"
             out["lineup"][role] = ghost

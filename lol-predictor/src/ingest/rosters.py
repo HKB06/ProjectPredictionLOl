@@ -17,7 +17,9 @@ Fichiers (`data/external/rosters/`) :
   - `current.csv`  : effectif actuel, une ligne par joueur (équipe, ligue, rôle, comptes) ;
   - `log.csv`      : journal des changements détectés (date, équipe, joueur, arrivée/départ) ;
   - `news.csv`     : annonces officielles Leaguepedia des 120 derniers jours ;
-  - `teams.csv`    : équipes suivies et leur ligue.
+  - `teams.csv`    : équipes suivies et leur ligue ;
+  - `registered.csv` : joueurs inscrits par équipe aux tournois à venir ou en cours (désigne
+    le titulaire quand un poste compte plusieurs joueurs).
 
 Usage :
     python -m src.ingest.rosters               # relevé + changements
@@ -83,23 +85,35 @@ def league_map(years: list[int]) -> dict[str, str]:
     return {**dict(zip(v["League"], v["league"])), **FIXED}
 
 
-def _next_rosters(year: int) -> pd.DataFrame:
-    """Rosters déjà inscrits aux tournois de la saison suivante (vide tant que rien n'est publié)."""
+NEXT_COLS = ["OverviewPage", "Team", "Player", "Role", "N", "League", "Name", "DateStart", "Date"]
+
+
+def _next_rosters(year: int) -> pd.DataFrame | None:
+    """Joueurs déjà inscrits aux tournois de la saison suivante (vide tant que rien n'est
+    publié ; None si le wiki n'a pas répondu)."""
     try:
         r = lp.cargo("TournamentPlayers=TP,Tournaments=T",
-                     "TP.OverviewPage=OverviewPage,TP.Team=Team,T.League=League,T.DateStart=DateStart",
+                     "TP.OverviewPage=OverviewPage,TP.Team=Team,TP.Player=Player,TP.Role=Role,"
+                     "TP.N_PlayerInTeam=N,T.League=League,T.Name=Name,T.DateStart=DateStart,"
+                     "T.Date=Date",
                      where=f"T.Year={year + 1}", join_on="TP.OverviewPage=T.OverviewPage")
     except RuntimeError:
-        return pd.DataFrame(columns=["OverviewPage", "Team", "League", "DateStart"])
-    return r
+        return None
+    return r.reindex(columns=NEXT_COLS)
 
 
-def followed_teams(year: int) -> pd.DataFrame:
+def followed_teams(year: int, nxt: pd.DataFrame | None = None,
+                   lmap: dict | None = None) -> pd.DataFrame:
     """Équipes suivies -> leur ligue (code Oracle), d'après leur tournoi le plus récent.
     Saison passée + saison en cours + saison suivante : en janvier, peu de tournois de
-    l'année existent encore, le suivi ne doit pas rétrécir."""
-    lmap = league_map([year - 1, year])
-    parts = [_next_rosters(year)]
+    l'année existent encore, le suivi ne doit pas rétrécir.
+    `nxt` : inscriptions de la saison suivante déjà lues (sinon demandées au wiki)."""
+    lmap = lmap or league_map([year - 1, year])
+    if nxt is None:
+        nxt = _next_rosters(year)
+    if nxt is None:
+        nxt = pd.DataFrame(columns=NEXT_COLS)
+    parts = [nxt[["OverviewPage", "Team", "League", "DateStart"]].drop_duplicates()]
     for y in (year - 1, year):
         if lp.path("rosters", y).exists() and lp.path("tournaments", y).exists():
             t = lp.load("tournaments", y)[["OverviewPage", "League", "DateStart"]]
@@ -114,6 +128,53 @@ def followed_teams(year: int) -> pd.DataFrame:
     teams = r.drop_duplicates("Team", keep="last")[["Team", "league", "DateStart"]]
     teams = teams[~teams["league"].isin(EVENTS) | ~teams["Team"].isin(r.loc[~r["event"], "Team"])]
     return teams.rename(columns={"Team": "team", "DateStart": "last_event"}).reset_index(drop=True)
+
+
+# ---------------------------------------------------------------- inscrits aux tournois
+REG_COLS = ["team", "player", "role", "n", "league", "tournament", "start", "end"]
+REG_STALE_DAYS = 45        # tournoi sans date de fin commencé depuis plus longtemps : terminé
+
+
+def open_tournaments(reg: pd.DataFrame, today: dt.date | None = None) -> pd.DataFrame:
+    """Inscriptions des tournois à venir ou en cours (ceux qui sont finis ne disent plus
+    qui jouera)."""
+    if reg.empty:
+        return reg
+    today = pd.Timestamp(today or dt.date.today())
+    start = pd.to_datetime(reg["start"], errors="coerce")
+    end = pd.to_datetime(reg["end"], errors="coerce")
+    stale = end.isna() & (start < today - pd.Timedelta(days=REG_STALE_DAYS))
+    return reg[(end.isna() | (end >= today)) & ~stale]
+
+
+def registered(year: int, nxt: pd.DataFrame | None,
+               lmap: dict | None = None) -> pd.DataFrame | None:
+    """Joueurs inscrits par équipe aux tournois à venir ou en cours, dans l'ordre du wiki.
+
+    C'est ce qui désigne le titulaire quand l'effectif compte plusieurs joueurs à un poste
+    (un remplaçant, un joueur de l'académie) : mesuré sur 2025-2026 dans les ligues
+    pariables, l'inscrit est le titulaire du premier match du tournoi dans 97 à 98 % des cas,
+    et le premier inscrit dans 96 % des cas quand ils sont plusieurs (tables lues après coup).
+    Seuls comptent les tournois des ligues couvertes par Oracle's Elixir (comme pour les
+    équipes suivies) : une coupe hors périmètre, jouée avec une équipe de circonstance, ne
+    dit rien du cinq de la ligue.
+    None si le wiki n'a pas répondu pour la saison suivante : on garde le relevé précédent."""
+    if nxt is None:
+        return None
+    cols = ["Team", "Player", "Role", "N", "League", "Name", "DateStart", "Date"]
+    parts = [nxt[cols]]
+    for y in (year - 1, year):
+        if lp.path("rosters", y).exists() and lp.path("tournaments", y).exists():
+            t = lp.load("tournaments", y)[["OverviewPage", "League", "Name", "DateStart", "Date"]]
+            r = lp.load("rosters", y)[["OverviewPage", "Team", "Player", "Role", "N"]]
+            parts.append(r.merge(t, on="OverviewPage")[cols])
+    reg = pd.concat([p for p in parts if len(p)] or parts[:1], ignore_index=True)
+    reg.columns = REG_COLS
+    reg["league"] = reg["league"].map(lmap or league_map([year - 1, year]))
+    reg = reg[reg["role"].isin(ROLES)].dropna(subset=["team", "player", "league"])
+    reg = open_tournaments(reg).copy()
+    reg["n"] = pd.to_numeric(reg["n"], errors="coerce")
+    return reg.sort_values(["team", "tournament", "n"]).reset_index(drop=True)
 
 
 # ---------------------------------------------------------------- effectifs
@@ -196,7 +257,10 @@ def read(name: str) -> pd.DataFrame:
 
 def run(year: int | None = None) -> dict:
     year = year or load_config()["scope"]["year"]
-    teams = followed_teams(year)
+    nxt = _next_rosters(year)
+    lmap = league_map([year - 1, year])
+    teams = followed_teams(year, nxt, lmap)
+    reg = registered(year, nxt, lmap)
     cur = fetch_current(teams["team"].tolist())
     if len(cur) < MIN_PLAYERS:
         raise RuntimeError(f"rosters : seulement {len(cur)} joueurs lus, relevé ignoré "
@@ -213,12 +277,17 @@ def run(year: int | None = None) -> dict:
     _write(cur, "current.csv")
     _write(log, "log.csv")
     _write(news, "news.csv")
-    return {"teams": len(teams), "players": len(cur), "changes": changes, "news": news}
+    if reg is not None:
+        _write(reg, "registered.csv")
+    return {"teams": len(teams), "players": len(cur), "changes": changes, "news": news,
+            "registered": None if reg is None else reg["team"].nunique()}
 
 
 def message(res: dict) -> str:
     ch = res["changes"]
     msg = f"{res['teams']} équipes · {res['players']} joueurs"
+    if res.get("registered") is not None:
+        msg += f" · {res['registered']} équipes inscrites à un tournoi à venir"
     if len(ch):
         arr = (ch["change"] == "arrivée").sum()
         msg += f" · {arr} arrivées, {len(ch) - arr} départs depuis le dernier relevé"
