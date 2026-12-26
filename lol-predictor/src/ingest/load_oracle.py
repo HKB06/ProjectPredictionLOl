@@ -16,10 +16,71 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 
 
+OE_FILE = "{year}_LoL_esports_match_data_from_OraclesElixir.csv"
+SEASON_MIN_BYTES = 10_000     # une poignée de games : la saison a commencé
+# Saison « jeune » : fichier de moins de 25 Mo (~3 000 games, vers fin mars). Tant qu'elle
+# l'est, tout ce qui ne lit que « la saison en cours » (Elo d'équipe de la saison, équipes
+# reconnues dans le calendrier, tables de matchs, notes de champions) lit aussi la saison
+# précédente : sinon, à la reprise de janvier, aucune équipe n'a encore joué et plus rien
+# n'est reconnu ni noté.
+YOUNG_SEASON_BYTES = 25_000_000
+
+
+def is_season_file(path: Path) -> bool:
+    """Un vrai CSV Oracle's Elixir (en-tête `gameid`), même tout petit (début de saison)."""
+    try:
+        if path.stat().st_size < SEASON_MIN_BYTES:
+            return False
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return "gameid" in f.readline().lower()
+    except OSError:
+        return False
+
+
+def resolve_season(cfg: dict) -> dict:
+    """Passe seule à la saison suivante dès que son fichier Oracle's Elixir est dans data/raw.
+
+    `config.yaml` donne la saison de départ (`scope.year`, `data.oracle_csv`). Si le fichier
+    de l'année suivante est là (la collecte le télécharge dès qu'Oracle's Elixir le publie,
+    voir `src.update.download_data.roll_season`), il devient la saison en cours et l'ancienne
+    rejoint `data.history_years`. Rien à modifier à la main en janvier, et tant que le
+    fichier n'existe pas tout continue sur la saison précédente.
+
+    `scope.config_year` garde l'année écrite dans le fichier de configuration.
+    """
+    data, scope = cfg.get("data") or {}, cfg.get("scope") or {}
+    base = int(scope.get("year") or 0)
+    if not base or not data.get("oracle_csv"):
+        return cfg
+    scope["config_year"] = base
+    rel = Path(data["oracle_csv"])
+    year = base
+    while is_season_file(ROOT / rel.with_name(OE_FILE.format(year=year + 1))):
+        year += 1
+    if year == base:
+        return cfg
+    data["oracle_csv"] = rel.with_name(OE_FILE.format(year=year)).as_posix()
+    data["history_years"] = sorted(set(data.get("history_years") or []) | set(range(base, year)))
+    scope["year"] = year
+    date_min = scope.get("date_min")
+    if date_min:                                   # « 2026-01-01 » -> « 2027-01-01 »
+        date_min = str(date_min)
+        scope["date_min"] = f"{int(date_min[:4]) + year - base}{date_min[4:]}"
+    return cfg
+
+
 def load_config(path: str | Path | None = None) -> dict:
     cfg_path = Path(path) if path else ROOT / "config.yaml"
     with open(cfg_path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        return resolve_season(yaml.safe_load(f))
+
+
+def is_young(path: Path) -> bool:
+    """La saison de ce fichier vient-elle de commencer ? (voir YOUNG_SEASON_BYTES)"""
+    try:
+        return path.stat().st_size < YOUNG_SEASON_BYTES
+    except OSError:
+        return False
 
 
 def season_files(cfg: dict, history: bool = True) -> list[tuple[int, Path]]:
@@ -28,12 +89,17 @@ def season_files(cfg: dict, history: bool = True) -> list[tuple[int, Path]]:
     Les saisons passées (`data.history_years`) servent à ne pas repartir de zéro en
     janvier : notes des joueurs et des équipes, pools, expérience, entraînement du
     modèle. Elles sont facultatives : un fichier absent est simplement ignoré.
+
+    `history=False` : la saison en cours seule, précédée de la saison d'avant tant que la
+    saison en cours est jeune (`is_young`).
     """
     current = ROOT / cfg["data"]["oracle_csv"]
     year = int(cfg["scope"].get("year") or 0)
+    years = cfg["data"].get("history_years") or [] if history else \
+        ([year - 1] if is_young(current) else [])
     out = []
-    for y in sorted(set(cfg["data"].get("history_years") or [])) if history else []:
-        p = current.with_name(f"{y}_LoL_esports_match_data_from_OraclesElixir.csv")
+    for y in sorted(set(years)):
+        p = current.with_name(OE_FILE.format(year=y))
         if y < year and p != current and p.exists():
             out.append((int(y), p))
     return out + [(year, current)]
@@ -73,8 +139,9 @@ def load_oracle(cfg: dict) -> pd.DataFrame:
         )
 
     # patch lu en texte pour ne pas perdre le zéro final (16.10 != 16.1)
-    df = pd.read_csv(csv_path, low_memory=False, dtype={"patch": "string"})
-    df.columns = [c.strip() for c in df.columns]
+    # Saison en cours, plus la précédente tant que la saison est jeune (`season_files`).
+    df = read_seasons(cfg, dtype={"patch": "string"}, history=False)
+    seasons = sorted(int(y) for y in df["season"].unique())
 
     # Filtres de périmètre
     leagues = cfg["scope"].get("leagues")
@@ -82,12 +149,13 @@ def load_oracle(cfg: dict) -> pd.DataFrame:
         df = df[df["league"].isin(leagues)]
     year = cfg["scope"].get("year")
     if year:
-        df = df[df["year"] == year]
+        df = df[df["year"].isin(seasons)]
 
     df["date"] = pd.to_datetime(df["date"], errors="coerce")
     date_min = cfg["scope"].get("date_min")
     if date_min:
-        df = df[df["date"] >= pd.to_datetime(date_min)]
+        back = pd.DateOffset(years=int(year) - seasons[0]) if year else pd.DateOffset(0)
+        df = df[df["date"] >= pd.to_datetime(date_min) - back]
 
     return df.reset_index(drop=True)
 

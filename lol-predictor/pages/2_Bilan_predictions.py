@@ -56,6 +56,10 @@ def main() -> None:
     )
 
     rec = load_records()
+    if rec.empty:                 # tout début de saison : aucune game jugeable pour l'instant
+        st.info("La saison vient de commencer : pas encore de game jugeable (il faut que les "
+                "deux équipes aient déjà joué 5 games). Le bilan se remplit au fil des matchs.")
+        st.stop()
     maxd = rec["date"].max()
 
     c = st.columns([3, 2])

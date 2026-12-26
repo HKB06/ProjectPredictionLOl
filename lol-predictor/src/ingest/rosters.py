@@ -228,6 +228,8 @@ def message(res: dict) -> str:
 def soloq_tracked(year: int) -> pd.Series:
     """Nombre de comptes soloQ suivis par joueur, d'après les fichiers du relevé (sans requête)."""
     from src.ingest import soloq as sq
+    if not sq.accounts_path(year).exists() and sq.accounts_path(year - 1).exists():
+        year -= 1               # 1er janvier : le relevé de l'année n'a pas encore tourné
     parts = []
     if sq.accounts_path(year).exists():
         a = sq.read_csv(sq.accounts_path(year))

@@ -96,6 +96,8 @@ def build_matches(df: pd.DataFrame) -> pd.DataFrame:
 
         records.append(rec)
 
+    if not records:
+        return pd.DataFrame()
     matches = pd.DataFrame(records).sort_values("date").reset_index(drop=True)
     return matches
 
@@ -119,6 +121,11 @@ def main() -> None:
     df = load_oracle(cfg)
 
     matches = build_matches(df)
+    if matches.empty:
+        # Aucune game des ligues suivies (tout début de saison) : les tables restent celles
+        # du dernier calcul plutôt que de devenir vides.
+        print("Aucune game des ligues suivies : tables conservées.")
+        return
     team_games = build_team_games(df)
 
     out_dir = ROOT / cfg["data"]["processed_dir"]

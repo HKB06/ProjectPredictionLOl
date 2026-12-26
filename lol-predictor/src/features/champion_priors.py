@@ -22,7 +22,7 @@ import bisect
 
 import pandas as pd
 
-from src.ingest.load_oracle import ROOT, load_config
+from src.ingest.load_oracle import ROOT, load_config, read_seasons
 
 K_CHAMP = 30.0  # lissage du winrate champion vers 0.5 (pool large -> k modéré)
 
@@ -34,12 +34,9 @@ def load_full_champion_results(cfg: dict, leagues: list[str] | None = None) -> p
     ligues données (ex. ["LPL","LCK","LEC","LCS"] pour ne garder que les majeures,
     afin d'éviter qu'une ligue plus faible ne fausse le winrate d'un champion).
     """
-    csv_path = ROOT / cfg["data"]["oracle_csv"]
-    df = pd.read_csv(
-        csv_path,
-        low_memory=False,
-        usecols=["league", "date", "position", "champion", "result"],
-    )
+    # saison en cours, plus la précédente tant qu'elle est jeune (sinon, en janvier, les
+    # notes de champions reposeraient sur quelques dizaines de games)
+    df = read_seasons(cfg, {"league", "date", "position", "champion", "result"}, history=False)
     if leagues:
         df = df[df["league"].isin(leagues)]
     players = df[df["position"].str.lower() != "team"].copy()

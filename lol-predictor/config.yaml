@@ -6,6 +6,10 @@ data:
   interim_dir: data/interim
   processed_dir: data/processed
   # Fichier attendu (à télécharger depuis oracleselixir.com -> Tools -> Downloads)
+  # CHANGEMENT DE SAISON : rien à modifier ici. Dès qu'Oracle's Elixir publie le fichier de
+  # l'année suivante, la collecte le télécharge et il devient seul la saison en cours ;
+  # l'année écrite ci-dessous rejoint alors `history_years` (voir
+  # src.ingest.load_oracle.resolve_season et src.update.download_data.roll_season).
   oracle_csv: data/raw/2026_LoL_esports_match_data_from_OraclesElixir.csv
   # ID Google Drive du CSV 2026 (stable, MAJ quotidienne par Oracle's Elixir).
   # Utilisé par src/update/download_data.py pour rafraîchir la data automatiquement.
@@ -21,6 +25,7 @@ scope:
   # et on FILTRE a l'evaluation (AUC par ligue) pour ne parier que la ou on est precis.
   # Exclu : academie/dev (LCKC, NACL...) trop chaotiques.
   leagues: [LCK, LPL, LEC, LCS, LJL, LCP, LAS, LFL, PRM, TCL, HLL, EBL]
+  # Saison de départ : avancée seule d'un an quand le fichier suivant existe (cf. plus haut).
   year: 2026
   date_min: "2026-01-01"
 

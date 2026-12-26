@@ -82,12 +82,24 @@ def _year() -> int:
     return dt.datetime.now(dt.timezone.utc).year
 
 
+def _january() -> bool:
+    """En janvier, la saison qui vient de finir reçoit encore ses dernières games et ses
+    derniers prix : on continue de la rafraîchir."""
+    return dt.datetime.now(dt.timezone.utc).month == 1
+
+
 def oracle() -> str:
     from src.ingest import build_match_table
-    from src.update.download_data import download_latest
-    path = download_latest()
+    from src.update.download_data import download_latest, roll_season
+    roll = roll_season()                 # saison suivante publiée ? (jamais bloquant)
+    cfg = load_config()                  # relu : la saison en cours a pu changer
+    if roll["rolled"]:
+        path = ROOT / cfg["data"]["oracle_csv"]      # vient d'être téléchargé
+    else:
+        path = download_latest(cfg)
     build_match_table.main()
-    return f"CSV Oracle {path.stat().st_size / 1e6:.0f} Mo"
+    return (f"CSV Oracle {cfg['scope']['year']} : {path.stat().st_size / 1e6:.1f} Mo"
+            + roll["note"])
 
 
 def history() -> str:
@@ -131,6 +143,12 @@ def leaguepedia() -> str:
             sizes.append(f"{name} {len(lp.load(name, _year(), refresh=True))}")
         except Exception as exc:  # noqa: BLE001 - les autres tables restent utiles
             errors.append(f"{name} : {exc}")
+    if _january():
+        for name in ("tournaments", "games"):
+            try:
+                lp.load(name, _year() - 1, refresh=True)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{name} {_year() - 1} : {exc}")
     if not errors or not any(e.startswith("players") for e in errors):
         build_accounts(_year())
     if errors:
@@ -149,6 +167,9 @@ def polymarket() -> str:
     msg = f"{res['new']} nouveaux matchs, {res['total']} en archive"
     if res["failed"]:
         msg += f", {res['failed']} à redemander"
+    if _january():
+        prev = backfill(_year() - 1)
+        msg += f" · {_year() - 1} : {prev['new']} nouveaux, {prev['total']} en archive"
     return msg
 
 

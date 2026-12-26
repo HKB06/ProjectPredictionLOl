@@ -15,6 +15,9 @@ from src.v2 import market as mk
 from src.v2.model import CONF, EVAL_MIN_GAMES, REFIT_DAYS, ablation, scoreboard, series_board
 
 
+YOUNG_SEASON = 300      # games jugées en dessous desquelles la saison en cours ne prouve rien
+
+
 @st.cache_data(show_spinner="Comparaison des modèles…")
 def _boards(version: float):
     cmp = load_engine()["cmp"]
@@ -59,8 +62,8 @@ def _market_boards(version: float, mversion: float):
 def _tab_market() -> None:
     b = _market_boards(data_version(), market_version())
     if b is None:
-        st.info("Pas encore assez de matchs cotés. L'archive des prix se remplit avec "
-                "`python -m src.update.refresh_all` (ou `python -m src.update.polymarket_history`).")
+        st.info("Pas encore assez de matchs cotés cette saison (il en faut 200 pour comparer "
+                "au marché). L'archive des prix se remplit seule au fil des matchs.")
         return
     sb = b["sb"].set_index("source")
     models = sb.drop("Marché (Polymarket)")
@@ -146,7 +149,14 @@ def main() -> None:
         st.caption(f"{n} games de test · {span[0]:%d/%m} → {span[1]:%d/%m/%Y} · équipes ayant "
                    f"déjà joué {EVAL_MIN_GAMES} games · nouveau modèle réentraîné tous les "
                    f"{REFIT_DAYS} jours sur le passé seulement{history}.")
-        _verdict(sb)
+        if n < YOUNG_SEASON:
+            st.warning(f"**La saison vient de commencer** : {n} games jugées, trop peu pour "
+                       "départager les modèles. Les tableaux « Par game », « Par série » et "
+                       "« Ce que chaque bloc apporte » ne portent que sur ces games ; la "
+                       "référence reste la saison précédente, ligne par ligne dans "
+                       "« Saison par saison ».")
+        else:
+            _verdict(sb)
         seasons = load_season_board()
         if seasons is not None:
             st.subheader("Saison par saison")
@@ -177,10 +187,10 @@ def main() -> None:
                    "négatif = il ajoute surtout du bruit pour l'instant. Les signaux de draft "
                    "« confort » et « bans ciblés » sont mesurés par rapport à la moyenne de la "
                    "ligue : en valeur brute ils reflétaient surtout le nombre de games connues.")
-        st.info("**Pas encore dans le modèle** : soloQ des joueurs (la "
-                "collecte démarre dès qu'une clé Riot est fournie : il faut plusieurs semaines "
-                "de relevés avant de pouvoir mesurer un signal), enjeu du match (équipe déjà "
-                "qualifiée ou éliminée). Le lieu est inconnu pour LCK, LCS, LCP et PRM.")
+        st.info("**Pas dans le modèle** : enjeu du match (équipe déjà qualifiée ou éliminée, "
+                "pas de source fiable), joueur sur champion (testé le 18/11/2026 : aucun gain, "
+                "affiché seulement sur la page Draft). Le lieu est inconnu pour LCK, LCS, LCP "
+                "et PRM.")
 
     with tab_match:
         teams = pred.teams

@@ -1,7 +1,13 @@
-"""Télécharge le CSV Oracle's Elixir 2026 le plus récent depuis Google Drive.
+"""Télécharge le CSV Oracle's Elixir de la saison en cours depuis Google Drive.
 
 Le fichier est mis à jour quotidiennement par Oracle's Elixir ; son ID Drive est
-stable (config.yaml -> data.oracle_drive_id).
+stable (config.yaml -> data.oracle_drive_id pour la saison écrite dans la configuration ;
+les saisons suivantes sont trouvées dans le dossier public, voir `roll_season`).
+
+Changement de saison (`roll_season`, appelé par la collecte) : dès la mi-décembre on
+regarde chaque jour si le fichier de l'année suivante existe ; quand il apparaît il est
+téléchargé, et `load_config` en fait aussitôt la saison en cours. En janvier, le fichier de
+la saison qui vient de finir est encore rafraîchi (ses dernières games arrivent en retard).
 
 ⚠️ Ce fichier est TRÈS téléchargé : Google impose un quota partagé ("Too many users...").
 On gère ça proprement :
@@ -14,13 +20,16 @@ Usage :
 """
 from __future__ import annotations
 
+import datetime as dt
+import json
+import time
 from pathlib import Path
 
-from src.ingest.load_oracle import ROOT, load_config
+from src.ingest.load_oracle import OE_FILE, ROOT, SEASON_MIN_BYTES, is_season_file, load_config
 
 # Fallback si absent de config.yaml (ID du 2026_LoL_esports_match_data_from_OraclesElixir.csv)
 OE_2026_FILE_ID = "1hnpbrUpBMS1TZI7IovfpKeZfWJH1Aptm"
-MIN_BYTES = 1_000_000  # un vrai CSV 2026 fait des dizaines de Mo
+SHRINK_GUARD = 0.5     # un téléchargement 2 fois plus petit que le fichier local est refusé
 
 # Dossier public d'Oracle's Elixir : un CSV par saison (ID Drive stable de chaque fichier).
 OE_FOLDER_ID = "1gLSw0RLjBbtaNy0dgnGQDAZOHIgCe-HH"
@@ -35,15 +44,53 @@ OE_FILE_IDS = {
 }
 
 
-def _looks_like_csv(path: Path) -> bool:
-    if not path.exists() or path.stat().st_size < MIN_BYTES:
-        return False
+def _looks_like_csv(path: Path, min_bytes: int = SEASON_MIN_BYTES) -> bool:
+    """En-tête Oracle's Elixir et taille plausible. Un fichier de début de saison ne fait
+    que quelques dizaines de Ko : le seuil vient du fichier qu'il remplace (`_download`)."""
+    return is_season_file(path) and path.stat().st_size >= min_bytes
+
+
+# ------------------------------------------------------------ identifiants Drive
+IDS_CACHE = ROOT / "data" / "raw" / "oracle_drive_ids.json"
+
+
+def _known_ids() -> dict[int, str]:
     try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            head = f.readline().lower()
-    except OSError:
-        return False
-    return "gameid" in head  # en-tête Oracle's Elixir
+        found = {int(k): v for k, v in json.loads(IDS_CACHE.read_text(encoding="utf-8")).items()}
+    except (OSError, ValueError):
+        found = {}
+    return {**found, **OE_FILE_IDS}
+
+
+def list_folder() -> dict[int, str]:
+    """Saison -> ID Drive, lu dans le dossier public d'Oracle's Elixir (une requête légère)."""
+    import gdown
+    files = gdown.download_folder(id=OE_FOLDER_ID, skip_download=True, quiet=True) or []
+    out = {}
+    for f in files:
+        name = Path(str(f.path)).name
+        if name.endswith(OE_FILE.format(year="")) and name[:4].isdigit():
+            out[int(name[:4])] = f.id
+    if out:
+        IDS_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        new = {**{k: v for k, v in _known_ids().items() if k not in OE_FILE_IDS},
+               **{k: v for k, v in out.items() if k not in OE_FILE_IDS}}
+        IDS_CACHE.write_text(json.dumps({str(k): v for k, v in sorted(new.items())}),
+                             encoding="utf-8")
+    return out
+
+
+def drive_id(year: int, cfg: dict | None = None) -> str:
+    """ID Drive du fichier d'une saison : configuration, liste connue, puis dossier public."""
+    cfg = cfg or load_config()
+    if year == cfg["scope"].get("config_year") and cfg["data"].get("oracle_drive_id"):
+        return cfg["data"]["oracle_drive_id"]
+    ids = _known_ids()
+    if year not in ids:
+        ids = {**ids, **list_folder()}
+    if year not in ids:
+        raise ValueError(f"Saison {year} absente du dossier Oracle's Elixir.")
+    return ids[year]
 
 
 def _try_gdown(file_id: str, tmp: Path) -> bool:
@@ -119,43 +166,77 @@ def _try_api(file_id: str, tmp: Path) -> bool:
 def season_path(year: int, cfg: dict | None = None) -> Path:
     """Emplacement local du CSV d'une saison (même dossier que la saison en cours)."""
     cfg = cfg or load_config()
-    return (ROOT / cfg["data"]["oracle_csv"]).with_name(
-        f"{year}_LoL_esports_match_data_from_OraclesElixir.csv")
+    return (ROOT / cfg["data"]["oracle_csv"]).with_name(OE_FILE.format(year=year))
 
 
 def download_season(year: int, cfg: dict | None = None, force: bool = False) -> Path:
     """Télécharge le CSV d'une saison passée. Une saison terminée ne change plus : on ne
     la retélécharge pas si elle est déjà là (sauf `force`)."""
-    if year not in OE_FILE_IDS:
-        raise ValueError(f"Saison {year} absente du dossier Oracle's Elixir ({min(OE_FILE_IDS)}"
-                         f"-{max(OE_FILE_IDS)}).")
     out = season_path(year, cfg)
     if _looks_like_csv(out) and not force:
         return out
-    return _download(OE_FILE_IDS[year], out)
+    return _download(drive_id(year, cfg), out)
 
 
 def download_latest(cfg: dict | None = None) -> Path:
+    """Fichier de la saison en cours (celle que `load_config` a retenue)."""
     cfg = cfg or load_config()
     out = ROOT / cfg["data"]["oracle_csv"]
-    file_id = cfg["data"].get("oracle_drive_id") or OE_2026_FILE_ID
-    return _download(file_id, out)
+    return _download(drive_id(int(cfg["scope"]["year"]), cfg), out)
+
+
+def roll_season(today: dt.date | None = None) -> dict:
+    """Changement de saison, sans jamais lever d'erreur (la collecte du jour continue).
+
+    - De la mi-décembre jusqu'à la bascule : cherche le fichier de la saison suivante dans
+      le dossier d'Oracle's Elixir et le télécharge dès qu'il existe. `load_config` en fait
+      alors la saison en cours, l'ancienne passe dans l'historique.
+    - En janvier, une fois la bascule faite : rafraîchit encore le fichier de la saison
+      précédente (les games de fin décembre y sont ajoutées avec retard).
+
+    Renvoie {"rolled": saison ou None, "note": texte pour le journal}.
+    """
+    today = today or dt.datetime.now(dt.timezone.utc).date()
+    cfg = load_config()
+    year = int(cfg["scope"]["year"])
+    res = {"rolled": None, "note": ""}
+    try:
+        if today.year > year or (today.year == year and (today.month, today.day) >= (12, 15)):
+            ids = list_folder()
+            if year + 1 in ids:
+                _download(ids[year + 1], season_path(year + 1, cfg))
+                res.update(rolled=year + 1,
+                           note=f" · saison {year + 1} publiée : bascule faite")
+            else:
+                res["note"] = f" · saison {year + 1} pas encore publiée"
+        elif today.year == year and today.month == 1 and season_path(year - 1, cfg).exists():
+            prev = season_path(year - 1, cfg)
+            if time.time() - prev.stat().st_mtime > 20 * 3600:      # une fois par jour
+                _download(drive_id(year - 1, cfg), prev)
+                res["note"] = f" · fin de saison {year - 1} rafraîchie"
+    except Exception as exc:  # noqa: BLE001 - jamais bloquant
+        lines = [ln.strip() for ln in str(exc).splitlines() if ln.strip()]
+        res["note"] = f" · changement de saison : à réessayer ({(lines or ['?'])[0][:120]})"
+    return res
 
 
 def _download(file_id: str, out: Path) -> Path:
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(out.name + ".tmp")
+    # Un fichier de saison ne fait que grossir : une réponse tronquée ne doit pas l'écraser.
+    floor = int(SHRINK_GUARD * out.stat().st_size) if out.exists() else SEASON_MIN_BYTES
+    floor = max(floor, SEASON_MIN_BYTES)
 
     print(f"[download] fichier {file_id} -> {out}")
     ok = False
     for attempt in (_try_gdown, _try_requests, _try_api):
         if tmp.exists():
             tmp.unlink()                     # reste d'un essai précédent (page HTML d'erreur)
-        if attempt(file_id, tmp) and _looks_like_csv(tmp):
+        if attempt(file_id, tmp) and _looks_like_csv(tmp, floor):
             ok = True
             break
 
-    if ok and _looks_like_csv(tmp):
+    if ok and _looks_like_csv(tmp, floor):
         tmp.replace(out)
         print(f"[download] OK ({out.stat().st_size / 1e6:.1f} Mo)")
         return out

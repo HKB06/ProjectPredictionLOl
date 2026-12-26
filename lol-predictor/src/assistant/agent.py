@@ -442,8 +442,9 @@ class DataContext:
                 if proc.exists():
                     tg = pd.read_parquet(proc, columns=["golddiffat15", "result"])
                 else:  # repli : lecture brute du CSV
-                    tg = pd.read_csv(ROOT / self.cfg["data"]["oracle_csv"], low_memory=False,
-                                     usecols=["position", "golddiffat15", "result"])
+                    from src.ingest.load_oracle import read_seasons
+                    tg = read_seasons(self.cfg, {"position", "golddiffat15", "result"},
+                                      history=False)
                     tg = tg[tg["position"].str.lower() == "team"]
                 tg = tg.dropna(subset=["golddiffat15", "result"])
                 X = tg[["golddiffat15"]].astype(float).values

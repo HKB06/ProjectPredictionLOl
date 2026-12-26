@@ -36,7 +36,6 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[2]
-CSV = ROOT / "data" / "raw" / "2026_LoL_esports_match_data_from_OraclesElixir.csv"
 
 # Seuils d'affichage (sample minimal pour qu'un chiffre soit montré)
 MIN_N_STATE = 30      # global : nb mini de séries dans un état pour l'afficher
@@ -51,10 +50,16 @@ _SERIES_COLS = {"gameid", "position", "side", "date", "teamname", "result",
                 "league", "game", "playoffs"}
 
 
-def load_games(csv: Path = CSV) -> pd.DataFrame:
-    """Une ligne par game : blue, red, winner, league, jour, n° de map, playoffs."""
-    df = pd.read_csv(csv, low_memory=False, usecols=lambda c: c.strip() in _SERIES_COLS)
-    df.columns = [c.strip() for c in df.columns]
+def load_games(csv: Path | None = None) -> pd.DataFrame:
+    """Une ligne par game : blue, red, winner, league, jour, n° de map, playoffs.
+
+    Sans `csv` : la saison en cours (plus la précédente tant qu'elle est jeune)."""
+    if csv is None:
+        from src.ingest.load_oracle import load_config, read_seasons
+        df = read_seasons(load_config(), _SERIES_COLS, history=False)
+    else:
+        df = pd.read_csv(csv, low_memory=False, usecols=lambda c: c.strip() in _SERIES_COLS)
+        df.columns = [c.strip() for c in df.columns]
     t = df[df["position"].astype(str).str.lower() == "team"].copy()
     t["date"] = pd.to_datetime(t["date"], errors="coerce")
     t = t.dropna(subset=["date", "teamname", "result"])

@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from src.ingest.load_oracle import ROOT, load_config
+from src.ingest.load_oracle import ROOT, load_config, read_seasons
 from src.update.bet_universe import is_bettable
 from src.update.elo import RELIABLE_ACC, calibrate, compute_elo, win_prob
 
@@ -51,8 +51,8 @@ def draft_model():
     """Ratings champions (+1 bleu / -1 rouge) appris sur tout le CSV (cf. draft_predict)."""
     from sklearn.linear_model import LogisticRegression
     cfg = load_config()
-    df = pd.read_csv(ROOT / cfg["data"]["oracle_csv"], low_memory=False, dtype={"patch": "string"})
-    df.columns = [c.strip() for c in df.columns]
+    # saison en cours, plus la précédente tant qu'elle est jeune (début de saison)
+    df = read_seasons(cfg, {"gameid", "position", "side", "result", "champion"}, history=False)
     pos = df["position"].str.lower()
     teams, players = df[pos == "team"], df[pos != "team"].copy()
     tb = (teams[teams["side"].str.lower() == "blue"][["gameid", "result"]]
