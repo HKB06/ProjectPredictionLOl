@@ -67,10 +67,13 @@ CONF = 0.70
 C_REG = 0.3
 CLIP_Z = 3.0
 SLOPE_REG = 120.0   # même régularisation que SHRINK_REG de l'ancien modèle
+YOUNG_SEASON_GAMES = 3000   # saison « jeune » (cf. `load_oracle.YOUNG_SEASON_BYTES`)
 
 CTX = {f"d_{k}": v for k, v in FACTORS.items()}
 GROUPS: dict[str, list[str]] = {
-    "Elo équipe": ["logit_team"],
+    # Elo d'équipe « rapide » : K triplé à la 1re game d'une saison, puis décroissant
+    # (`context_factors.SEASON_BOOST`). L'ancien Elo (`logit_team`) reste la référence.
+    "Elo équipe": ["logit_team_fast"],
     "Elo joueur": ["logit_player"],
     "Méta & pool": ["d_meta_comfort", "d_pool_meta", "d_pool_min", "d_pool_mean"],
     "Draft (staff)": ["d_draft_comfort", "d_draft_meta", "d_draft_edge", "d_target_bans"],
@@ -118,7 +121,8 @@ LABELS = {**{k: v[1] for k, v in SIGNALS.items()}, **CTX,
           **{f"d_{k}": v for k, v in DRAFT_FACTORS.items()},
           **{f"d_{k}": v for k, v in CHAMP_FACTORS.items()},
           **{f"d_{k}": v[1] for k, v in PERF_FACTORS.items()},
-          "logit_team": "Elo équipe (ancien)", "logit_player": "Elo joueur"}
+          "logit_team": "Elo équipe (ancien)", "logit_player": "Elo joueur",
+          "logit_team_fast": "Elo équipe (début de saison accéléré)"}
 
 
 def _logit(p):
@@ -237,6 +241,7 @@ def build_dataset(cfg: dict | None = None) -> tuple[pd.DataFrame, dict]:
     pl, pl_state = build_player_table(cfg)
     df = ctx.merge(pl, on="gameid", how="left")
     df["logit_team"] = _logit(df["p_elo"])
+    df["logit_team_fast"] = _logit(df["p_elo_fast"])
     df["logit_player"] = _logit(df["p_player"])
     elo = compute_elo(cfg, history=True)
     # calibration par ligue apprise game après game, jamais sur l'avenir (l'état final
@@ -454,10 +459,18 @@ class Predictor:
         self.soloq = SoloqLayer()
         if res is not None and PURE in res and all(c in res for c in SOLOQ):
             self.soloq.fit(res)
-        # Équipes de la saison en cours seulement, les plus actives d'abord.
-        cur = df[df["season"] == df["season"].max()]
+        # Équipes de la saison en cours, les plus actives d'abord. Saison qui démarre : on
+        # ajoute celles de la saison précédente, sinon seules les équipes ayant déjà joué
+        # seraient proposées aux premiers matchs.
+        last = df["season"].max()
+        cur = df[df["season"] == last]
         played = pd.concat([cur["blue"], cur["red"]]).value_counts()
         self.teams = list(played.index)
+        if len(cur) < YOUNG_SEASON_GAMES:
+            prev = df[df["season"] == last - 1]
+            before = pd.concat([prev["blue"], prev["red"]]).value_counts()
+            seen = set(self.teams)
+            self.teams += [t for t in before.index if t not in seen]
 
     def lineup(self, team: str) -> dict:
         """Le cinq attendu de `team` (`src.v2.lineups.expected`)."""
@@ -468,8 +481,10 @@ class Predictor:
              ea: dict, eb: dict, league: str | None,
              ra: dict | None = None, rb: dict | None = None) -> pd.DataFrame:
         ctx = self.states["ctx"]
+        fast = getattr(ctx, "elo_fast", ctx.elo)     # moteur d'avant le 26/12/2026 : ancien Elo
         row = {"league": league,
                "logit_team": _logit(win_prob(ctx.elo[a], ctx.elo[b])),
+               "logit_team_fast": _logit(win_prob(fast[a], fast[b])),
                "logit_player": _logit(win_prob(pa["rating"], pb["rating"]))}
         for k in FACTORS:
             row[f"d_{k}"] = ca[k] - cb[k]

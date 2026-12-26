@@ -39,7 +39,7 @@ if hasattr(sys.stdout, "reconfigure"):
 DIR = ROOT / "data" / "cache"
 CACHE = DIR / "engine.pkl"
 META = DIR / "engine.json"
-FORMAT = 3              # à augmenter si le contenu du moteur change de forme
+FORMAT = 4              # à augmenter si le contenu du moteur change de forme
 STALE_H = 1.0           # retard toléré pendant que la collecte refait le calcul
 # Code dont dépend le résultat : le modifier doit déclencher un recalcul.
 _CODE = ["config.yaml", "src/update/elo.py", "src/features/context_factors.py",

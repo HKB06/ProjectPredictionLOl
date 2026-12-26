@@ -58,6 +58,16 @@ MAIN_LINEUP_N = 10      # fenêtre du 5 habituel
 SHRINK_K = 10.0         # lissage des surperformances vers 0
 FEARLESS_MIN_OBS = 20   # games 2+ de série observées avant de trancher Fearless
 FEARLESS_MAX_REPEAT = 0.02
+# Elo d'équipe « rapide » : K multiplié par 1 + SEASON_BOOST × exp(-n / SEASON_TAU), n = games
+# déjà jouées par l'équipe dans la saison (×3 à la 1re game, ×1,7 à la 6e, ×1,1 à la 16e).
+# Après une intersaison l'effectif a changé : les premiers résultats pèsent plus. Mesuré le
+# 26/12/2026 sur 2023-2026 (v2 sans soloQ, log-loss ×1000, IC 90 %) : ligues pariables +0,7
+# [+0,4 ; +0,9], dont 1re game de la saison +6,1 [+0,7 ; +11,9] (114 games) ; toutes ligues
+# +0,1 [−0,1 ; +0,2]. Gain du même signe pour tous les réglages essayés (×2 à ×5, tau 3 à 8)
+# et sur chaque saison 2024, 2025, 2026 des ligues pariables. L'ancien Elo (`elo`, `p_elo`)
+# reste intact : il sert de référence.
+SEASON_BOOST = 2.0
+SEASON_TAU = 5.0
 
 _PLAYER_COLS = ["gameid", "date", "league", "playoffs", "patch", "position",
                 "playerid", "playername", "teamname", "champion", "golddiffat15"]
@@ -114,6 +124,10 @@ class _State:
         # Valeurs par défaut nommées (pas de lambda) : l'état doit pouvoir être enregistré.
         self.elo: dict[str, float] = defaultdict(_base_elo)
         self.n: dict[str, int] = defaultdict(int)
+        # Elo « rapide » (voir SEASON_BOOST) et games jouées dans la saison en cours
+        self.elo_fast: dict[str, float] = defaultdict(_base_elo)
+        self.season_of: dict[str, int] = {}
+        self.season_n: dict[str, int] = defaultdict(int)
         # joueur -> liste (date, champion, gd15)
         self.player_hist: dict[str, list] = defaultdict(list)
         # joueur -> gd15 connus, dans l'ordre, et leur somme (forme de lane sans tout relire)
@@ -207,9 +221,16 @@ class _State:
         return n
 
     # --------------------------------------------------------- mise à jour --
-    def update(self, g, lineups: dict, players: list[tuple], p_blue: float) -> None:
+    def fast_prob(self, blue: str, red: str) -> float:
+        """P(bleu gagne) selon l'Elo « rapide » (voir SEASON_BOOST)."""
+        return win_prob(self.elo_fast[blue], self.elo_fast[red])
+
+    def update(self, g, lineups: dict, players: list[tuple], p_blue: float,
+               p_fast: float | None = None) -> None:
         """`players` : (équipe, poste, joueur, champion ou None, gold diff @15) de la game."""
         date, lg = g.date, g.league
+        if p_fast is None:
+            p_fast = self.fast_prob(g.blue, g.red)
         patch = g.patch if isinstance(g.patch, str) else None     # patch absent de certaines games
         self.last_date = date
         if self.fearless_season.get(lg) != g.season:
@@ -266,6 +287,13 @@ class _State:
         self.elo[g.red] += K * mult * ((1 - g.yb) - (1 - p_blue))
         self.n[g.blue] += 1
         self.n[g.red] += 1
+        for team, won, p in ((g.blue, g.yb, p_fast), (g.red, 1 - g.yb, 1 - p_fast)):
+            if self.season_of.get(team) != g.season:
+                self.season_of[team] = g.season
+                self.season_n[team] = 0
+            k = K * (1 + SEASON_BOOST * np.exp(-self.season_n[team] / SEASON_TAU))
+            self.elo_fast[team] += k * mult * (won - p)
+            self.season_n[team] += 1
 
 
 def build_context(cfg: dict | None = None) -> tuple[pd.DataFrame, _State]:
@@ -291,16 +319,18 @@ def build_context(cfg: dict | None = None) -> tuple[pd.DataFrame, _State]:
             lineups[team][pos] = pid
         patch = g.patch if isinstance(g.patch, str) else None
         p_blue = win_prob(stt.elo[g.blue], stt.elo[g.red])
+        p_fast = stt.fast_prob(g.blue, g.red)
         fb = stt.team_features(g.blue, lineups.get(g.blue, {}), g.date, patch)
         fr = stt.team_features(g.red, lineups.get(g.red, {}), g.date, patch)
         row = {"gameid": g.gameid, "date": g.date, "season": g.season, "league": g.league,
                "blue": g.blue, "red": g.red, "yb": g.yb, "p_elo": p_blue,
+               "p_elo_fast": p_fast,
                "nmin": min(stt.n[g.blue], stt.n[g.red]),
                "fearless": stt.is_fearless(g.league)}
         for k in FACTORS:
             row[f"d_{k}"] = fb[k] - fr[k]
         rows.append(row)
-        stt.update(g, lineups, players, p_blue)
+        stt.update(g, lineups, players, p_blue, p_fast)
     return pd.DataFrame(rows), stt
 
 
@@ -322,6 +352,7 @@ def team_snapshot(stt: _State, team: str, date: pd.Timestamp | None = None,
     feats["fearless"] = stt.is_fearless(feats["league"])
     feats["lineup"] = lu
     feats["elo"] = stt.elo.get(team, BASE)
+    feats["elo_fast"] = getattr(stt, "elo_fast", stt.elo).get(team, BASE)
     feats["patch"] = patch
     return feats
 
