@@ -34,6 +34,7 @@ import pandas as pd
 
 from src.ingest import leaguepedia as lp
 from src.ingest.load_oracle import load_config, read_seasons
+from src.ingest.team_names import linked_names
 from src.update.watchlist import norm
 from src.v2.external import link_games
 
@@ -168,7 +169,9 @@ def expected(index: dict | None, team: str, last: dict) -> dict:
     if not index:
         return out
     cur = _roster()
-    keys = {norm(team)} | {norm(t) for t in index["team_lp"].get(team, ())}
+    # noms sous lesquels le wiki peut connaître l'équipe : le sien, ceux de ses games reliées,
+    # et ses noms successifs (équipe renommée qui n'a pas encore rejoué)
+    keys = {norm(team)} | {norm(t) for t in index["team_lp"].get(team, ())} | linked_names(team)
     rows = cur[cur["tkey"].isin(keys)] if len(cur) else cur
     regs, tournament = _next_tournament(keys)
     if not len(rows) and not len(regs):

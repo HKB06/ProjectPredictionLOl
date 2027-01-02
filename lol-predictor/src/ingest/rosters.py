@@ -19,7 +19,9 @@ Fichiers (`data/external/rosters/`) :
   - `news.csv`     : annonces officielles Leaguepedia des 120 derniers jours ;
   - `teams.csv`    : équipes suivies et leur ligue ;
   - `registered.csv` : joueurs inscrits par équipe aux tournois à venir ou en cours (désigne
-    le titulaire quand un poste compte plusieurs joueurs).
+    le titulaire quand un poste compte plusieurs joueurs) ;
+  - `renames.csv`  : changements de nom d'équipes depuis fin 2022 (`src.ingest.team_names` :
+    reconnaître au calendrier une équipe écrite sous son nouveau nom).
 
 Usage :
     python -m src.ingest.rosters               # relevé + changements
@@ -219,6 +221,24 @@ def fetch_news(teams: set[str]) -> pd.DataFrame:
     return n.reset_index(drop=True)
 
 
+RENAMES_SINCE = "2022-11-01"      # couvre les saisons rejouées par le modèle
+MIN_RENAMES = 100                 # garde-fou : moins de lignes = réponse incomplète du wiki
+
+
+def fetch_renames() -> pd.DataFrame | None:
+    """Changements de nom d'équipes notés par le wiki (renommage, nouvelle marque, rachat de
+    place). None si le wiki n'a pas répondu ou a répondu à moitié : on garde le relevé d'avant."""
+    try:
+        r = lp.cargo("TeamRenames", "Date=date,OriginalName=old,NewName=new,Verb=verb",
+                     where=f"Date >= '{RENAMES_SINCE}'", order_by="Date")
+    except RuntimeError:
+        return None
+    if len(r) < MIN_RENAMES or not {"date", "old", "new", "verb"} <= set(r.columns):
+        return None
+    r["date"] = r["date"].astype(str).str[:10]
+    return r[["date", "old", "new", "verb"]].dropna(subset=["old", "new"]).reset_index(drop=True)
+
+
 # ---------------------------------------------------------------- journal
 def _diff(old: pd.DataFrame, new: pd.DataFrame, today: str, teams: set) -> pd.DataFrame:
     """Arrivées et départs, sur les équipes suivies aux deux relevés (une équipe qui entre
@@ -279,8 +299,12 @@ def run(year: int | None = None) -> dict:
     _write(news, "news.csv")
     if reg is not None:
         _write(reg, "registered.csv")
+    ren = fetch_renames()
+    if ren is not None:
+        _write(ren, "renames.csv")
     return {"teams": len(teams), "players": len(cur), "changes": changes, "news": news,
-            "registered": None if reg is None else reg["team"].nunique()}
+            "registered": None if reg is None else reg["team"].nunique(),
+            "renames": None if ren is None else len(ren)}
 
 
 def message(res: dict) -> str:

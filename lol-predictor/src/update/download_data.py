@@ -50,6 +50,22 @@ def _looks_like_csv(path: Path, min_bytes: int = SEASON_MIN_BYTES) -> bool:
     return is_season_file(path) and path.stat().st_size >= min_bytes
 
 
+class EmptySeason(RuntimeError):
+    """Le fichier de la saison existe chez Oracle's Elixir mais ne contient encore aucune
+    game (en-tête seul) : cas normal entre la mi-décembre et le premier match de janvier."""
+
+
+def _header_only(path: Path) -> bool:
+    """Un CSV Oracle's Elixir réduit à sa ligne d'en-tête (ou à quelques lignes)."""
+    try:
+        if path.stat().st_size >= SEASON_MIN_BYTES:
+            return False
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return "gameid" in f.readline().lower()
+    except OSError:
+        return False
+
+
 # ------------------------------------------------------------ identifiants Drive
 IDS_CACHE = ROOT / "data" / "raw" / "oracle_drive_ids.json"
 
@@ -204,9 +220,13 @@ def roll_season(today: dt.date | None = None) -> dict:
         if today.year > year or (today.year == year and (today.month, today.day) >= (12, 15)):
             ids = list_folder()
             if year + 1 in ids:
-                _download(ids[year + 1], season_path(year + 1, cfg))
-                res.update(rolled=year + 1,
-                           note=f" · saison {year + 1} publiée : bascule faite")
+                try:
+                    _download(ids[year + 1], season_path(year + 1, cfg))
+                    res.update(rolled=year + 1,
+                               note=f" · saison {year + 1} publiée : bascule faite")
+                except EmptySeason:
+                    res["note"] = (f" · saison {year + 1} : fichier publié mais encore vide "
+                                   "(aucune game jouée), bascule au premier match")
             else:
                 res["note"] = f" · saison {year + 1} pas encore publiée"
         elif today.year == year and today.month == 1 and season_path(year - 1, cfg).exists():
@@ -228,12 +248,15 @@ def _download(file_id: str, out: Path) -> Path:
     floor = max(floor, SEASON_MIN_BYTES)
 
     print(f"[download] fichier {file_id} -> {out}")
-    ok = False
+    ok = empty = False
     for attempt in (_try_gdown, _try_requests, _try_api):
         if tmp.exists():
             tmp.unlink()                     # reste d'un essai précédent (page HTML d'erreur)
         if attempt(file_id, tmp) and _looks_like_csv(tmp, floor):
             ok = True
+            break
+        if not out.exists() and _header_only(tmp):
+            empty = True                     # bien téléchargé, mais la saison n'a pas commencé
             break
 
     if ok and _looks_like_csv(tmp, floor):
@@ -243,6 +266,8 @@ def _download(file_id: str, out: Path) -> Path:
 
     if tmp.exists():
         tmp.unlink()
+    if empty:
+        raise EmptySeason("Fichier de saison encore vide chez Oracle's Elixir (en-tête seul).")
     raise RuntimeError(
         "Téléchargement impossible (quota Drive partagé ?). Data locale conservée. "
         f"Réessaie plus tard, ou télécharge à la main : https://drive.google.com/uc?id={file_id}"

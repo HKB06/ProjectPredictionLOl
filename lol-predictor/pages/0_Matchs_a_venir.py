@@ -178,6 +178,22 @@ def main() -> None:
             "modèle** (Elo d'équipe) : le moteur du nouveau modèle n'est pas disponible ou "
             "l'équipe lui est inconnue.")
 
+    # Effectif incomplet : un poste sans titulaire connu est compté au niveau moyen de la
+    # ligue ; ces matchs n'ont ni 🎯 ni ⭐ tant que le joueur n'est pas annoncé.
+    _roles = {"top": "top", "jng": "jungle", "mid": "mid", "bot": "bot", "sup": "support"}
+    _missing: dict[str, list] = {}
+    for r in covered:
+        if not r.get("passed"):
+            for team, roles in (r.get("unknown") or {}).items():
+                _missing.setdefault(team, roles)
+    if _missing:
+        st.warning(
+            "**Effectif incomplet** : titulaire pas encore connu pour "
+            + " ; ".join(f"**{t}** ({', '.join(_roles.get(x, x) for x in roles)})"
+                         for t, roles in sorted(_missing.items()))
+            + ". Le poste est compté au niveau moyen de la ligue : pas de 🎯 ni de ⭐ sur leurs "
+              "matchs tant que le joueur n'est pas annoncé (effectifs relus toutes les 6 h).")
+
     # --- 🎯 À chasser (DU JOUR) : nos favoris confiants = candidats value ---
     from src.update.paris import now_paris
     _today = now_paris().strftime("%Y-%m-%d")

@@ -17,6 +17,7 @@ import unicodedata
 from pathlib import Path
 
 from src.ingest.load_oracle import ROOT, load_config
+from src.ingest.team_names import linked_names, name_key
 from src.models.high_confidence import CONF_GAME  # seuil "haute confiance" (cf. backtest)
 from src.update.bet_universe import is_bettable, universe
 from src.update.elo import (RELIABLE_ACC, calibrate, compute_elo, competition_code, resolve_league,
@@ -100,13 +101,25 @@ def fuzzy_match(toks: set[str], team_tokens: dict[str, set[str]]) -> str | None:
 # Noms des books / de Polymarket qui ne se déduisent pas du nom Oracle (clé = nom normalisé).
 # Sans eux, ces équipes étaient confondues avec une autre : « Los Heretics » (l'académie, en
 # LES) avec Team Heretics, « LOS » (LØS, CBLOL) avec Los Ratones.
-ALIASES = {"losheretics": "Team Heretics Academy", "los": "LØS"}
+# « KaBuM! Eports » : faute de frappe du calendrier lolesports 2027.
+ALIASES = {"losheretics": "Team Heretics Academy", "los": "LØS",
+           "kabumeports": "KaBuM! Esports"}
 
 
 def alias_of(name: str, known) -> str | None:
-    """Équipe connue désignée par un alias déclaré, sinon None."""
+    """Équipe connue désignée par un alias déclaré, ou par un autre de ses noms successifs
+    (`src.ingest.team_names` : « RED Kalunga » = RED Canids, « KaBuM! Esports » = KaBuM! Ilha
+    das Lendas), sinon None. Un nom qui existe tel quel dans `known` n'est pas un alias."""
     target = ALIASES.get(norm(name))
-    return target if target in known else None
+    if target in known:
+        return target
+    keys = linked_names(target or name)
+    if len(keys) < 2:
+        return None
+    hits = [t for t in known if name_key(t) in keys]
+    if len(hits) != 1 or name_key(hits[0]) == name_key(name):
+        return None                        # aucun ou plusieurs noms connus : on ne devine pas
+    return hits[0]
 
 
 def same_team(x: str, y: str) -> bool:
@@ -118,6 +131,11 @@ def same_team(x: str, y: str) -> bool:
     if not tx or not ty:
         return False
     if tx == ty:
+        return True
+    if ALIASES.get(norm(x)) == y or ALIASES.get(norm(y)) == x:
+        return True                        # « LOS » (Polymarket) = LØS
+    names = linked_names(x)                # ancien et nouveau nom de la même équipe
+    if len(names) > 1 and name_key(y) in names:
         return True
     inter = tx & ty
     if inter != tx and inter != ty:
@@ -370,17 +388,29 @@ def build_rows(days: int = 7, cfg: dict | None = None,
                      and pf_game >= CONF_GAME and pf_raw >= CONF_GAME)
         strong = (p_series >= 0.62 or p_series <= 0.38) and conf and reliable and bettable
         p_game_elo, p_series_elo, high_conf_elo, model = p_game, p_series, high_conf, "elo"
+        unknown: dict[str, list] = {}     # équipe -> postes du cinq attendu sans titulaire connu
         if predictor is not None:
             # Nouveau modèle : le 🎯 est son favori à >= 70 % par game (côtés non connus),
             # avec assez de games, sans cross-ligue, sur une compétition pariable. Pas de
             # filtre « ligue fiable » : il est déjà calibré ligue par ligue.
+            # Ni 🎯 ni ⭐ tant qu'un poste d'une des deux équipes n'a pas de titulaire connu
+            # (joueur parti, remplaçant pas annoncé) : ce poste est compté au niveau moyen de
+            # la ligue, la proba repose sur un joueur qui n'existe pas.
             try:
+                from src.v2.lineups import UNKNOWN
                 mm = predictor.matchup(a, b, int(m["bestof"] or 1), league=code)
                 p_game = float(mm["games"]["Nouveau · v2 complet"])
                 p_series = series_prob(p_game, wn)
                 pf_game = max(p_game, 1 - p_game)
-                high_conf = bool(bettable and conf and not xleague and pf_game >= CONF_GAME)
-                strong = bool((p_series >= 0.62 or p_series <= 0.38) and conf and bettable)
+                for team, lu in zip((a, b), mm.get("lineups") or ()):
+                    miss = [role for role, pid in (lu.get("lineup") or {}).items()
+                            if str(pid).startswith(UNKNOWN)]
+                    if miss:
+                        unknown[team] = miss
+                high_conf = bool(bettable and conf and not xleague and pf_game >= CONF_GAME
+                                 and not unknown)
+                strong = bool((p_series >= 0.62 or p_series <= 0.38) and conf and bettable
+                              and not unknown)
                 model = "v2"
             except Exception:  # noqa: BLE001 - équipe absente du moteur : Elo pour ce match
                 pass
@@ -392,7 +422,7 @@ def build_rows(days: int = 7, cfg: dict | None = None,
             "bestof": m["bestof"],
             "p1": p_series, "p2": 1 - p_series,
             "p1_elo": p_series_elo, "p2_elo": 1 - p_series_elo, "p_game_elo": p_game_elo,
-            "high_conf_elo": high_conf_elo, "model": model,
+            "high_conf_elo": high_conf_elo, "model": model, "unknown": unknown,
             "p1_raw": series_prob(p_game_raw, wn),    # avant calibration (info)
             "elo1": elo[a], "elo2": elo[b],
             "n1": n[a], "n2": n[b],
